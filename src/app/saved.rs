@@ -7,8 +7,21 @@ use std::collections::VecDeque;
 use tokio::sync::mpsc;
 
 /// Capture the queue at the keystroke, then leave disk I/O off the terminal thread.
-pub(super) fn start(app: &mut App, save: bool, demo: bool, tx: &mpsc::Sender<Action>) -> bool {
+pub(super) fn start(
+    app: &mut App,
+    save: bool,
+    demo: bool,
+    name: Option<String>,
+    tx: &mpsc::Sender<Action>,
+) -> bool {
     let tx = tx.clone();
+    if let Some(ref slot_name) = name
+        && !saved_queue::valid_name(slot_name)
+    {
+        app.notice =
+            Some("Queue names must be 1–32 ASCII letters, digits, hyphens or underscores.".into());
+        return false;
+    }
     if save {
         if app.queue.is_empty() || app.queue.len() > saved_queue::MAX_TRACKS {
             app.notice = Some(format!(
@@ -18,40 +31,59 @@ pub(super) fn start(app: &mut App, save: bool, demo: bool, tx: &mpsc::Sender<Act
             return false;
         }
         let queue = app.queue.clone();
-        app.notice = Some("Saving queue…".into());
+        app.notice = Some(match &name {
+            Some(n) => format!("Saving queue '{n}'…"),
+            None => "Saving queue…".into(),
+        });
         tokio::task::spawn_blocking(move || {
-            let result = saved_queue::save(&queue, demo).map(|()| queue.len());
-            let _ = tx.blocking_send(Action::QueueSaved(result));
+            let result =
+                saved_queue::save_named(&queue, demo, name.as_deref()).map(|()| queue.len());
+            let _ = tx.blocking_send(Action::QueueSaved { name, result });
         });
     } else {
         let generation = app.queue_generation;
-        app.notice = Some("Opening saved queue…".into());
+        app.notice = Some(match &name {
+            Some(n) => format!("Opening saved queue '{n}'…"),
+            None => "Opening saved queue…".into(),
+        });
         tokio::task::spawn_blocking(move || {
+            let result = saved_queue::load_named(demo, name.as_deref());
             let _ = tx.blocking_send(Action::QueueLoaded {
                 generation,
-                result: saved_queue::load(demo),
+                name,
+                result,
             });
         });
     }
     true
 }
 
-pub(super) fn on_saved(app: &mut App, result: Result<usize, String>) {
+pub(super) fn on_saved(app: &mut App, name: Option<String>, result: Result<usize, String>) {
     app.notice = Some(match result {
-        Ok(1) => "Saved 1 upcoming track.".into(),
-        Ok(count) => format!("Saved {count} upcoming tracks."),
+        Ok(1) => match name {
+            Some(n) => format!("Saved 1 upcoming track to '{n}'."),
+            None => "Saved 1 upcoming track.".into(),
+        },
+        Ok(count) => match name {
+            Some(n) => format!("Saved {count} upcoming tracks to '{n}'."),
+            None => format!("Saved {count} upcoming tracks."),
+        },
         Err(message) => message,
     });
 }
 
-pub(super) fn on_loaded(app: &mut App, result: Result<VecDeque<Track>, String>) {
+pub(super) fn on_loaded(
+    app: &mut App,
+    name: Option<String>,
+    result: Result<VecDeque<Track>, String>,
+) {
     app.notice = Some(match result {
         Err(message) => message,
-        Ok(tracks) => append(app, tracks),
+        Ok(tracks) => append(app, name.as_deref(), tracks),
     });
 }
 
-fn append(app: &mut App, tracks: VecDeque<Track>) -> String {
+fn append(app: &mut App, name: Option<&str>, tracks: VecDeque<Track>) -> String {
     if let Some(item) = tracks
         .iter()
         .find(|track| !app.providers.contains(&track.provider))
@@ -69,9 +101,11 @@ fn append(app: &mut App, tracks: VecDeque<Track>) -> String {
     if app.view == View::Queue && app.selected.is_none() && !app.queue.is_empty() {
         app.selected = Some(0);
     }
-    match count {
-        1 => "Appended 1 saved track.".into(),
-        _ => format!("Appended {count} saved tracks."),
+    match (count, name) {
+        (1, Some(n)) => format!("Appended 1 saved track from '{n}'."),
+        (_, Some(n)) => format!("Appended {count} saved tracks from '{n}'."),
+        (1, None) => "Appended 1 saved track.".into(),
+        (_, None) => format!("Appended {count} saved tracks."),
     }
 }
 
@@ -94,6 +128,7 @@ mod tests {
     fn loaded(tracks: VecDeque<Track>) -> Action {
         Action::QueueLoaded {
             generation: 0,
+            name: None,
             result: Ok(tracks),
         }
     }

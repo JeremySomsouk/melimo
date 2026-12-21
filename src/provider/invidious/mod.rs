@@ -230,8 +230,12 @@ impl StreamResolver for InvidiousProvider {
     }
 }
 
-impl MusicProvider for InvidiousProvider {
-    async fn search_tracks(&self, query: String) -> Result<Vec<Track>, String> {
+impl InvidiousProvider {
+    pub async fn search_tracks_page(
+        &self,
+        query: String,
+        page: usize,
+    ) -> Result<Vec<Track>, String> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -239,9 +243,15 @@ impl MusicProvider for InvidiousProvider {
             .instance
             .join("api/v1/search")
             .map_err(|_| "Invalid Invidious endpoint.")?;
-        url.query_pairs_mut()
-            .append_pair("q", query.trim())
-            .append_pair("type", "video");
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("q", query.trim())
+                .append_pair("type", "video");
+            if page > 1 {
+                pairs.append_pair("page", &page.to_string());
+            }
+        }
         let result = self.json(url).await?;
         let rows = result
             .as_array()
@@ -259,6 +269,12 @@ impl MusicProvider for InvidiousProvider {
             tracks.push(video.item()?);
         }
         Ok(tracks)
+    }
+}
+
+impl MusicProvider for InvidiousProvider {
+    async fn search_tracks(&self, query: String) -> Result<Vec<Track>, String> {
+        self.search_tracks_page(query, 1).await
     }
 }
 

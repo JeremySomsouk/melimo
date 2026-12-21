@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+- Add repeat modes (`Off`, `Queue`, `Track`) on `R`, live upcoming-queue shuffle
+  on `S`, and non-stopping queue clear on `c`.
+- Add named saved queues via `:save queue <name>` and `:load queue <name>` (or
+  `:append saved queue <name>`), alongside the default slot.
+- Add inline list filtering on `F` in Search, Playlists, and Queue views.
+- Add combined Deezer + Invidious search (`All` on `P`) with concurrent fan-out
+  and interleaved results, plus search pagination (`M` to load more results).
+- Extend bounded next-track preparation to Invidious and surface codec, sample
+  rate, repeat mode, and next-track readiness in the player view.
+- Add HTTP `Range` byte-offset seeking on stripe-aligned Deezer MP3 streams with
+  automatic fallback to decode-forward seeking when unsupported.
+- Add `[ui]` (`theme`, opt-in `mouse`) and `[playback]` (`default_volume`,
+  `seek_step_secs`, `auto_restore_queue`) sections in `config.toml`.
+- Add optional mouse support (scroll lists, click rows, click progress bar to
+  seek) when `[ui] mouse = true`.
+- Expand CI to test both Linux and macOS and add an automated GitHub Release
+  binary workflow for `v*` tags.
+
 ## 0.4.0 — Unreleased
 
 - Redesign the keyboard-first player with contextual controls, ink and mint

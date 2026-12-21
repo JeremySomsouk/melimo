@@ -13,16 +13,17 @@ use ratatui::{
     text::Line,
     widgets::{Cell, Clear, Paragraph, Row, Table, TableState},
 };
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub struct Palette {
     query: String,
-    selected: Option<&'static str>,
+    selected: Option<String>,
 }
 
 struct Command {
-    label: &'static str,
+    label: Cow<'static, str>,
     aliases: &'static str,
     binding: Binding,
 }
@@ -51,25 +52,17 @@ impl Command {
 fn commands(app: &App) -> Vec<Command> {
     use KeyCode::{Char, Delete, Enter, Tab};
     let mut items = Vec::new();
-    let mut add = |key, label, aliases| {
+    let mut add = |key, label: &'static str, aliases| {
         items.push(Command {
-            label,
+            label: Cow::Borrowed(label),
             aliases,
             binding: Binding::Key(key),
         })
     };
 
-    let selected_track = match app.view {
-        View::Search if !app.showing_playlists => app.selected.and_then(|i| app.tracks.get(i)),
-        View::Queue => app.selected.and_then(|i| app.queue.get(i)),
-        View::NowPlaying => app.opened.as_ref(),
-        _ => None,
-    };
+    let selected_track = app.selected_track();
     match app.view {
-        View::Search
-            if app.showing_playlists
-                && app.selected.and_then(|i| app.playlists.get(i)).is_some() =>
-        {
+        View::Search if app.showing_playlists && app.selected_playlist_index().is_some() => {
             add(Enter, "Open selected playlist", "inspect browse");
             add(Char('a'), "Play selected playlist", "play all");
             add(Char('r'), "Shuffle selected playlist", "random play");
@@ -90,9 +83,11 @@ fn commands(app: &App) -> Vec<Command> {
             let index = app.selected.unwrap_or_default();
             if index > 0 {
                 add(Char('E'), "Move to front of queue", "promote play next");
-                add(Char('K'), "Move up in queue", "reorder earlier");
+                if app.list_filter.is_empty() {
+                    add(Char('K'), "Move up in queue", "reorder earlier");
+                }
             }
-            if index + 1 < app.queue.len() {
+            if app.list_filter.is_empty() && index + 1 < app.queue.len() {
                 add(Char('J'), "Move down in queue", "reorder later");
             }
             add(Delete, "Remove from queue", "delete item song");
@@ -103,6 +98,20 @@ fn commands(app: &App) -> Vec<Command> {
         }
         _ => {}
     }
+    if matches!(app.view, View::Search | View::Queue) {
+        add(Char('F'), "Filter visible list", "narrow search match");
+    }
+    if app.view == View::Search && app.can_load_more && !app.showing_playlists {
+        add(Char('M'), "Load more results", "next page paginate");
+    }
+    if app.queue.len() >= 2 {
+        add(
+            Char('S'),
+            "Shuffle upcoming queue",
+            "random order keep playing",
+        );
+    }
+    add(Char('R'), "Cycle repeat mode", "loop track queue off");
     if selected_track.is_some_and(|track| track.provider == ProviderId::Deezer) {
         add(
             Char('f'),
@@ -209,33 +218,72 @@ fn commands(app: &App) -> Vec<Command> {
     }
     if !app.queue.is_empty() {
         items.push(Command {
-            label: "Save queue",
+            label: Cow::Borrowed("Clear upcoming queue"),
+            aliases: "empty drop keep playing",
+            binding: Binding::Direct(Action::ClearQueue),
+        });
+        items.push(Command {
+            label: Cow::Borrowed("Save queue"),
             aliases: "store snapshot session",
-            binding: Binding::Direct(Action::SaveQueue),
+            binding: Binding::Direct(Action::SaveQueue(None)),
         });
     }
     items.push(Command {
-        label: "Append saved queue",
+        label: Cow::Borrowed("Append saved queue"),
         aliases: "restore load session snapshot",
-        binding: Binding::Direct(Action::RestoreQueue),
+        binding: Binding::Direct(Action::RestoreQueue(None)),
     });
     items
+}
+
+fn named_queue_command(query: &str, app: &App) -> Option<Command> {
+    let trimmed = query.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("save queue ") {
+        let name = trimmed[trimmed.len() - rest.len()..].trim();
+        if !app.queue.is_empty() && crate::config::saved_queue::valid_name(name) {
+            return Some(Command {
+                label: Cow::Owned(format!("Save queue '{name}'")),
+                aliases: "save queue named snapshot",
+                binding: Binding::Direct(Action::SaveQueue(Some(name.to_owned()))),
+            });
+        }
+    }
+    for prefix in ["append saved queue ", "load queue ", "restore queue "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let name = trimmed[trimmed.len() - rest.len()..].trim();
+            if crate::config::saved_queue::valid_name(name) {
+                return Some(Command {
+                    label: Cow::Owned(format!("Append saved queue '{name}'")),
+                    aliases: "append load restore queue named snapshot",
+                    binding: Binding::Direct(Action::RestoreQueue(Some(name.to_owned()))),
+                });
+            }
+        }
+    }
+    None
 }
 
 impl Palette {
     fn matches(&self, app: &App) -> Vec<Command> {
         let terms = self.query.to_ascii_lowercase();
-        commands(app)
+        let mut results: Vec<Command> = commands(app)
             .into_iter()
             .filter(|cmd| cmd.matches(&terms))
-            .collect()
+            .collect();
+        if let Some(named) = named_queue_command(&self.query, app) {
+            results.insert(0, named);
+        }
+        results
     }
 
     // Playback and search can update the available commands while the palette is open.
     // Keep a deliberately highlighted command attached to its identity until it is run.
     fn selected_index(&self, matches: &[Command]) -> Option<usize> {
-        match self.selected {
-            Some(label) => matches.iter().position(|command| command.label == label),
+        match &self.selected {
+            Some(label) => matches
+                .iter()
+                .position(|command| command.label.as_ref() == label.as_str()),
             None => (!matches.is_empty()).then_some(0),
         }
     }
@@ -272,7 +320,7 @@ impl Palette {
                     KeyCode::Up => selected.unwrap_or(0).saturating_sub(1),
                     _ => 0,
                 };
-                palette.selected = Some(matches[index].label);
+                palette.selected = Some(matches[index].label.to_string());
             }
             KeyCode::Char(ch) if !ch.is_control() => {
                 palette.query.push(ch);
@@ -288,7 +336,7 @@ impl Palette {
     }
 
     pub fn render(&self, frame: &mut Frame, app: &App) {
-        let theme = Theme::from_env();
+        let theme = Theme::resolve(&app.theme_name);
         let size = frame.area();
         let area = size.centered(Constraint::Length(58), Constraint::Length(13));
         let matches = self.matches(app);
@@ -344,7 +392,7 @@ impl Palette {
                     Binding::Direct(_) => String::new(),
                 };
                 Row::new([
-                    Cell::from(command.label),
+                    Cell::from(command.label.as_ref()),
                     Cell::from(Line::from(key).right_aligned()),
                 ])
             });
@@ -421,7 +469,10 @@ mod tests {
             KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
             &app,
         );
-        assert_eq!(slot.as_ref().unwrap().selected, Some("Pause playback"));
+        assert_eq!(
+            slot.as_ref().unwrap().selected.as_deref(),
+            Some("Pause playback")
+        );
         app.playback = PlaybackState::Paused;
         assert!(Palette::handle_key(&mut slot, enter, &app).is_none());
         assert!(slot.is_some());
@@ -451,8 +502,11 @@ mod tests {
             "Pause playback",
             "Play previous track",
         ] {
-            assert!(!available.contains(&unavailable), "{unavailable}");
+            assert!(
+                !available.iter().any(|l| l.as_ref() == unavailable),
+                "{unavailable}"
+            );
         }
-        assert!(available.contains(&"Append saved queue"));
+        assert!(available.iter().any(|l| l.as_ref() == "Append saved queue"));
     }
 }

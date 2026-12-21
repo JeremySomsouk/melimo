@@ -1,6 +1,6 @@
-use super::{format_time, state};
+use super::{UiLayout, format_time, state};
 use crate::{
-    app::state::{App, PlaybackState},
+    app::state::{App, PlaybackState, RepeatMode},
     provider::Track,
     tui::theme::Theme,
 };
@@ -11,7 +11,7 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 
-pub(super) fn full(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+pub(super) fn full(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, layout: &mut UiLayout) {
     let Some(track) = &app.opened else {
         state(
             frame,
@@ -44,20 +44,25 @@ pub(super) fn full(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         Constraint::Min(0),
     ])
     .areas(inner);
-    let status = playback_label(app);
+    let status = status_line(app);
+    let mut meta_parts = vec![format!("[{}]", track.provider.label())];
+    if !track.album.is_empty() {
+        meta_parts.push(track.album.clone());
+    }
+    if let Some(info) = &app.stream_info {
+        let khz = f64::from(info.sample_rate) / 1000.0;
+        meta_parts.push(format!("{} · {khz:.1} kHz", info.codec));
+    }
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(status, theme.signal()),
             Line::styled(track.title.as_str(), theme.title()),
             Line::raw(track.artist.as_str()),
-            Line::styled(
-                format!("[{}]  {}", track.provider.label(), track.album),
-                theme.secondary(),
-            ),
+            Line::styled(meta_parts.join("  ·  "), theme.secondary()),
         ]),
         metadata,
     );
-    timeline(frame, progress, app, track, theme);
+    layout.progress_bar = Some(timeline(frame, progress, app, track, theme));
     if let PlaybackState::Error(reason) = &app.playback {
         // Use the listening area for long recovery messages from the provider.
         let recovery = if app.karaoke {
@@ -75,7 +80,12 @@ pub(super) fn full(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(
-                    format!("Space {} · ←/→ seek 10s", pause_verb(app)),
+                    format!(
+                        "Space {} · ←/→ seek {}s · R repeat {}",
+                        pause_verb(app),
+                        app.seek_step(),
+                        app.repeat.label()
+                    ),
                     theme.accent(),
                 ),
                 Line::styled(
@@ -185,7 +195,7 @@ fn lyrics(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-pub(super) fn dock(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
+pub(super) fn dock(frame: &mut Frame, area: Rect, app: &App, theme: &Theme, layout: &mut UiLayout) {
     let Some(track) = &app.opened else {
         return;
     };
@@ -215,7 +225,7 @@ pub(super) fn dock(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     if let PlaybackState::Error(error) = &app.playback {
         frame.render_widget(Line::styled(error, theme.signal()), bar);
     } else {
-        timeline(frame, bar, app, track, theme);
+        layout.progress_bar = Some(timeline(frame, bar, app, track, theme));
     }
     let hint_text = if app.show_help {
         "Close help"
@@ -232,7 +242,7 @@ pub(super) fn dock(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     );
 }
 
-fn timeline(frame: &mut Frame, area: Rect, app: &App, track: &Track, theme: &Theme) {
+fn timeline(frame: &mut Frame, area: Rect, app: &App, track: &Track, theme: &Theme) -> Rect {
     let times = format!(
         "{} / {}",
         format_time(app.elapsed),
@@ -256,6 +266,21 @@ fn timeline(frame: &mut Frame, area: Rect, app: &App, track: &Track, theme: &The
         rail,
     );
     frame.render_widget(Line::styled(times, theme.title()), label);
+    Rect {
+        width: width as u16,
+        ..rail
+    }
+}
+
+fn status_line(app: &App) -> String {
+    let mut parts = vec![playback_label(app).to_owned()];
+    if app.repeat != RepeatMode::Off {
+        parts.push(format!("Repeat {}", app.repeat.label()));
+    }
+    if app.next_prepared {
+        parts.push("Next ready".into());
+    }
+    parts.join("  ·  ")
 }
 
 fn pause_verb(app: &App) -> &str {

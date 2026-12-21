@@ -1,4 +1,4 @@
-use super::{format_time, state};
+use super::{UiLayout, format_time, state};
 use crate::{
     app::state::{App, DISCOVER, DISCOVER_GROUPS},
     provider::{ProviderId, Track},
@@ -86,9 +86,33 @@ pub(super) fn search(
     app: &App,
     theme: &Theme,
     table: &mut TableState,
+    layout: &mut UiLayout,
 ) {
-    let [input, results] =
-        Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+    let show_filter = app.filter_editing || !app.list_filter.is_empty();
+    let [input, filter_bar, results] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(u16::from(show_filter)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    if show_filter {
+        let text = if app.filter_editing {
+            format!(" Filter: {}▏", app.list_filter)
+        } else {
+            format!(" Filter: {}  (Esc clears)", app.list_filter)
+        };
+        frame.render_widget(
+            Line::styled(
+                text,
+                if app.filter_editing {
+                    theme.accent()
+                } else {
+                    theme.secondary()
+                },
+            ),
+            filter_bar,
+        );
+    }
     let kind = if app.playlist_search {
         "playlists"
     } else {
@@ -187,7 +211,9 @@ pub(super) fn search(
     }
     table.select(app.selected);
     if app.showing_playlists {
-        let rows = app.playlists.iter().map(|p| {
+        let indices = app.filtered_playlist_indices();
+        let rows = indices.iter().map(|&idx| {
+            let p = &app.playlists[idx];
             Row::new([
                 Cell::from(p.title.as_str()),
                 Cell::from(if p.tracks > 0 {
@@ -197,24 +223,43 @@ pub(super) fn search(
                 }),
             ])
         });
+        let block = theme.panel(format!(" {title} · {} ", indices.len()));
+        let inner = block.inner(results);
+        if inner.height > 1 {
+            layout.table_rows = Some(Rect {
+                y: inner.y + 1,
+                height: inner.height - 1,
+                ..inner
+            });
+            layout.table_offset = table.offset();
+            layout.row_height = 1;
+        }
         frame.render_stateful_widget(
             Table::new(rows, [Constraint::Fill(1), Constraint::Length(8)])
                 .header(Row::new(["Playlist", "Tracks"]).style(theme.secondary()))
-                .block(theme.panel(format!(" {title} · {} ", app.playlists.len())))
+                .block(block)
                 .row_highlight_style(theme.selected())
                 .highlight_symbol("› "),
             results,
             table,
         );
     } else {
+        let indices = app.filtered_track_indices();
+        let mut panel = theme.panel(format!(" {title} · {} ", indices.len()));
+        if app.can_load_more {
+            panel = panel.title_bottom(
+                Line::styled(" M  Load more results ", theme.secondary()).right_aligned(),
+            );
+        }
         tracks(
             frame,
             results,
             theme,
             table,
-            theme.panel(format!(" {title} · {} ", app.tracks.len())),
-            app.tracks.iter(),
+            panel,
+            indices.iter().map(|&idx| &app.tracks[idx]),
             false,
+            layout,
         );
     }
 }
@@ -225,6 +270,7 @@ pub(super) fn queue(
     app: &App,
     theme: &Theme,
     table: &mut TableState,
+    layout: &mut UiLayout,
 ) {
     if app.queue.is_empty() {
         state(
@@ -238,6 +284,31 @@ pub(super) fn queue(
         );
         return;
     }
+    let show_filter = app.filter_editing || !app.list_filter.is_empty();
+    let [filter_bar, area] = Layout::vertical([
+        Constraint::Length(u16::from(show_filter)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    if show_filter {
+        let text = if app.filter_editing {
+            format!(" Filter queue: {}▏", app.list_filter)
+        } else {
+            format!(" Filter queue: {}  (Esc clears)", app.list_filter)
+        };
+        frame.render_widget(
+            Line::styled(
+                text,
+                if app.filter_editing {
+                    theme.accent()
+                } else {
+                    theme.secondary()
+                },
+            ),
+            filter_bar,
+        );
+    }
+    let indices = app.filtered_queue_indices();
     let selection = app.selected.unwrap_or(0);
     let duration = |count| {
         let mut known = 0u64;
@@ -259,19 +330,29 @@ pub(super) fn queue(
     table.select(app.selected);
     let title = format!(
         " Up next · {} · {} total ",
-        app.queue.len(),
+        indices.len(),
         duration(app.queue.len())
     );
     let mut panel = theme.panel(title);
-    if selection > 0 {
+    if selection > 0 && app.list_filter.is_empty() {
         panel = panel.title_bottom(Line::styled(
             format!(" {} queued before selection ", duration(selection)),
             theme.secondary(),
         ));
     }
-    tracks(frame, area, theme, table, panel, app.queue.iter(), true);
+    tracks(
+        frame,
+        area,
+        theme,
+        table,
+        panel,
+        indices.iter().map(|&idx| &app.queue[idx]),
+        true,
+        layout,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tracks<'a>(
     frame: &mut Frame,
     area: Rect,
@@ -280,6 +361,7 @@ fn tracks<'a>(
     panel: Block,
     tracks: impl ExactSizeIterator<Item = &'a Track>,
     ordered: bool,
+    layout: &mut UiLayout,
 ) {
     let wide = area.width >= 88;
     let stacked = area.width < 56 && area.height >= 6;
@@ -305,7 +387,8 @@ fn tracks<'a>(
     headers.push("Time");
     // Table eagerly collects its rows. Only format the visible tracks, even for a long queue.
     let row_height = if stacked { 2 } else { 1 };
-    let capacity = usize::from(panel.inner(area).height.saturating_sub(1) / row_height).max(1);
+    let inner = panel.inner(area);
+    let capacity = usize::from(inner.height.saturating_sub(1) / row_height).max(1);
     let max_start = tracks.len().saturating_sub(capacity);
     let mut start = table.offset().min(max_start);
     if let Some(selected) = table.selected() {
@@ -314,6 +397,15 @@ fn tracks<'a>(
             .min(max_start);
     }
     *table.offset_mut() = start;
+    if inner.height > 1 {
+        layout.table_rows = Some(Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        });
+        layout.table_offset = start;
+        layout.row_height = row_height;
+    }
     let mut window =
         TableState::default().with_selected(table.selected().and_then(|i| i.checked_sub(start)));
     let rows = tracks

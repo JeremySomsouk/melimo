@@ -1,7 +1,33 @@
-use super::action::Action;
+use super::action::{Action, StreamInfo};
 use crate::provider::{BrowseKind, BrowseResults, Playlist, ProviderId, Track};
 use rand::seq::SliceRandom;
 use std::collections::VecDeque;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    Queue,
+    Track,
+}
+
+impl RepeatMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Queue,
+            Self::Queue => Self::Track,
+            Self::Track => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Queue => "Queue",
+            Self::Track => "Track",
+        }
+    }
+}
 
 #[derive(Default, PartialEq, Eq)]
 pub enum View {
@@ -43,6 +69,15 @@ impl Default for Volume {
 
 impl Volume {
     const STEP: f32 = 0.05;
+
+    pub fn from_percent(percent: u8) -> Self {
+        let level = (f32::from(percent.min(100)) / 100.0).clamp(0.0, 1.0);
+        Self {
+            level,
+            muted: false,
+            before_mute: level,
+        }
+    }
 
     /// Gain actually sent to the audio device (0.0 while muted).
     pub fn effective(&self) -> f32 {
@@ -90,13 +125,17 @@ impl Volume {
 #[derive(Default)]
 pub struct App {
     pub search_provider: ProviderId,
+    pub search_all: bool,
     pub providers: Vec<ProviderId>,
+    pub repeat: RepeatMode,
     pub karaoke: bool,
     pub lyrics: Option<Result<crate::provider::Lyrics, String>>,
     pub quit: bool,
     pub show_help: bool,
     pub editing: bool,
     pub query: String,
+    pub filter_editing: bool,
+    pub list_filter: String,
     pub tracks: Vec<Track>,
     pub selected: Option<usize>,
     pub opened: Option<Track>,
@@ -104,6 +143,9 @@ pub struct App {
     pub loading: bool,
     pub error: Option<String>,
     pub searched: bool,
+    pub search_page: usize,
+    pub can_load_more: bool,
+    last_search_query: String,
     pub playlists: Vec<Playlist>,
     pub playlist_search: bool,
     pub showing_playlists: bool,
@@ -122,13 +164,20 @@ pub struct App {
     pub buffering: bool,
     pub pause_requested: bool,
     pub volume: Volume,
+    pub stream_info: Option<StreamInfo>,
+    pub next_prepared: bool,
+    pub seek_step_secs: u64,
+    pub theme_name: String,
+    pub mouse_enabled: bool,
 }
 
 pub struct SearchRequest {
     pub provider: ProviderId,
+    pub search_all: bool,
     pub id: u64,
     pub query: String,
     pub kind: BrowseKind,
+    pub page: usize,
 }
 
 pub const DISCOVER: &[(&str, &str)] = &[
@@ -161,8 +210,102 @@ pub const DISCOVER_GROUPS: &[(&str, &[usize])] = &[
 impl App {
     const HISTORY_LIMIT: usize = 64;
 
+    pub fn seek_step(&self) -> u64 {
+        if self.seek_step_secs == 0 {
+            10
+        } else {
+            self.seek_step_secs
+        }
+    }
+
+    pub fn search_label(&self) -> &str {
+        if self.search_all {
+            "All (Deezer + Invidious)"
+        } else {
+            self.search_provider.name()
+        }
+    }
+
     pub fn has_previous(&self) -> bool {
         !self.history.is_empty()
+    }
+
+    pub fn filtered_track_indices(&self) -> Vec<usize> {
+        let needle = self.list_filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return (0..self.tracks.len()).collect();
+        }
+        self.tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.title.to_ascii_lowercase().contains(&needle)
+                    || t.artist.to_ascii_lowercase().contains(&needle)
+                    || t.album.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn filtered_playlist_indices(&self) -> Vec<usize> {
+        let needle = self.list_filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return (0..self.playlists.len()).collect();
+        }
+        self.playlists
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.title.to_ascii_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn filtered_queue_indices(&self) -> Vec<usize> {
+        let needle = self.list_filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return (0..self.queue.len()).collect();
+        }
+        self.queue
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.title.to_ascii_lowercase().contains(&needle)
+                    || t.artist.to_ascii_lowercase().contains(&needle)
+                    || t.album.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn selected_track_index(&self) -> Option<usize> {
+        let row = self.selected?;
+        self.filtered_track_indices().get(row).copied()
+    }
+
+    pub fn selected_playlist_index(&self) -> Option<usize> {
+        let row = self.selected?;
+        self.filtered_playlist_indices().get(row).copied()
+    }
+
+    pub fn selected_queue_index(&self) -> Option<usize> {
+        let row = self.selected?;
+        self.filtered_queue_indices().get(row).copied()
+    }
+
+    pub fn selected_track(&self) -> Option<&Track> {
+        match self.view {
+            View::Search if !self.showing_playlists => {
+                self.selected_track_index().and_then(|i| self.tracks.get(i))
+            }
+            View::Queue => self.selected_queue_index().and_then(|i| self.queue.get(i)),
+            View::NowPlaying => self.opened.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn clear_filter(&mut self) {
+        self.filter_editing = false;
+        self.list_filter.clear();
     }
 
     fn begin_playback(&mut self, track: Track) {
@@ -176,7 +319,18 @@ impl App {
         }
         self.notice = None;
         self.lyrics = None;
+        self.stream_info = None;
         self.opened = Some(track);
+        self.playback_id += 1;
+        self.playback = PlaybackState::Loading;
+        self.elapsed = 0;
+        self.elapsed_ms = 0;
+        self.pause_requested = false;
+        self.buffering = false;
+    }
+
+    fn replay_current(&mut self) {
+        self.stream_info = None;
         self.playback_id += 1;
         self.playback = PlaybackState::Loading;
         self.elapsed = 0;
@@ -190,9 +344,8 @@ impl App {
             return false;
         };
         if self.view == View::Queue {
-            self.selected = self
-                .queue
-                .len()
+            let count = self.filtered_queue_indices().len();
+            self.selected = count
                 .checked_sub(1)
                 .map(|last| self.selected.unwrap_or(0).saturating_sub(1).min(last));
         }
@@ -206,56 +359,105 @@ impl App {
         self.loading = true;
         self.error = None;
         self.editing = false;
+        self.clear_filter();
         self.view = View::Search;
         self.showing_playlists = matches!(kind, BrowseKind::Playlists | BrowseKind::Library);
         self.tracks.clear();
         self.playlists.clear();
         self.selected = None;
+        self.search_page = 0;
+        self.can_load_more = false;
+        self.last_search_query = if matches!(kind, BrowseKind::Tracks) {
+            query.clone()
+        } else {
+            String::new()
+        };
         Some(SearchRequest {
             provider: self.search_provider,
+            search_all: self.search_all && matches!(kind, BrowseKind::Tracks),
             id: self.request_id,
             query,
             kind,
+            page: 0,
         })
     }
     fn result_count(&self) -> usize {
         if self.view == View::Queue {
-            self.queue.len()
+            self.filtered_queue_indices().len()
         } else if self.view == View::Discover {
             DISCOVER.len()
         } else if self.showing_playlists {
-            self.playlists.len()
+            self.filtered_playlist_indices().len()
         } else {
-            self.tracks.len()
+            self.filtered_track_indices().len()
         }
     }
 
     pub fn update(&mut self, action: Action) -> Option<SearchRequest> {
         match action {
             Action::CycleProvider => {
-                if let Some(index) = self
-                    .providers
-                    .iter()
-                    .position(|p| *p == self.search_provider)
-                {
-                    self.search_provider = self.providers[(index + 1) % self.providers.len()];
+                if self.providers.len() > 1 {
+                    if self.search_all {
+                        self.search_all = false;
+                        self.search_provider = self.providers[0];
+                    } else if let Some(index) = self
+                        .providers
+                        .iter()
+                        .position(|p| *p == self.search_provider)
+                    {
+                        if index + 1 < self.providers.len() {
+                            self.search_provider = self.providers[index + 1];
+                        } else {
+                            self.search_all = true;
+                        }
+                    }
                 }
                 self.request_id += 1;
                 self.pending_playlist_play = None;
                 self.loading = false;
                 self.playlist_search = false;
                 self.showing_playlists = false;
+                self.clear_filter();
                 self.tracks.clear();
                 self.playlists.clear();
                 self.selected = None;
                 self.collection = None;
                 self.error = None;
                 self.searched = false;
+                self.search_page = 0;
+                self.can_load_more = false;
                 self.view = View::Search;
-                self.notice = Some(format!(
-                    "{} search · / to edit",
-                    self.search_provider.name()
-                ));
+                self.notice = Some(format!("{} search · / to edit", self.search_label()));
+            }
+            Action::CycleRepeat => {
+                self.repeat = self.repeat.next();
+                self.notice = Some(format!("Repeat: {}", self.repeat.label()));
+            }
+            Action::ClearQueue => {
+                if self.queue.is_empty() {
+                    self.notice = Some("Queue is already empty.".into());
+                } else {
+                    self.queue_generation = self.queue_generation.wrapping_add(1);
+                    self.queue.clear();
+                    self.clear_filter();
+                    if self.view == View::Queue {
+                        self.selected = None;
+                    }
+                    self.notice = Some("Queue cleared.".into());
+                }
+            }
+            Action::ShuffleQueue => {
+                if self.queue.len() < 2 {
+                    self.notice = Some("Add at least two upcoming tracks to shuffle.".into());
+                } else {
+                    let mut items: Vec<Track> = self.queue.drain(..).collect();
+                    items.shuffle(&mut rand::rng());
+                    self.queue = items.into();
+                    if self.view == View::Queue {
+                        self.selected = (self.result_count() > 0).then_some(0);
+                    }
+                    self.notice = Some("Shuffled upcoming queue.".into());
+                }
             }
             Action::ToggleLyrics => {
                 self.karaoke = !self.karaoke;
@@ -271,26 +473,36 @@ impl App {
             }
             Action::Login
             | Action::ToggleFavorite
-            | Action::SaveQueue
-            | Action::RestoreQueue
+            | Action::SaveQueue(_)
+            | Action::RestoreQueue(_)
             | Action::Redraw => {}
-            Action::QueueSaved(result) => super::saved::on_saved(self, result),
-            Action::QueueLoaded { generation, result } => {
+            Action::QueueSaved { name, result } => super::saved::on_saved(self, name, result),
+            Action::QueueLoaded {
+                generation,
+                name,
+                result,
+            } => {
                 if generation == self.queue_generation {
-                    super::saved::on_loaded(self, result);
+                    super::saved::on_loaded(self, name, result);
                 }
             }
             Action::QueueNext if self.view == View::Queue => {
-                if let Some(track) = self.selected.and_then(|i| self.queue.remove(i)) {
+                if let Some(index) = self.selected_queue_index()
+                    && let Some(track) = self.queue.remove(index)
+                {
                     self.queue.push_front(track);
-                    self.selected = Some(0);
+                    if self.list_filter.is_empty() {
+                        self.selected = Some(0);
+                    } else {
+                        self.selected = (self.result_count() > 0).then_some(0);
+                    }
                     self.notice = Some("Selected track is next.".into());
                 }
             }
             Action::Enqueue | Action::QueueNext => {
                 if self.view == View::Search
                     && !self.showing_playlists
-                    && let Some(track) = self.selected.and_then(|i| self.tracks.get(i)).cloned()
+                    && let Some(track) = self.selected_track().cloned()
                 {
                     if matches!(action, Action::QueueNext) {
                         self.queue.push_front(track);
@@ -303,6 +515,7 @@ impl App {
             }
             Action::MoveQueued(direction) => {
                 if self.view == View::Queue
+                    && self.list_filter.is_empty()
                     && let Some(index) = self.selected
                     && index < self.queue.len()
                 {
@@ -315,10 +528,11 @@ impl App {
             }
             Action::RemoveQueued => {
                 if self.view == View::Queue
-                    && let Some(index) = self.selected
+                    && let Some(index) = self.selected_queue_index()
                 {
+                    let row = self.selected.unwrap_or(0);
                     self.queue.remove(index);
-                    self.selected = self.queue.len().checked_sub(1).map(|last| index.min(last));
+                    self.selected = self.result_count().checked_sub(1).map(|last| row.min(last));
                 }
             }
             Action::FavoriteFinished(result) => {
@@ -332,6 +546,7 @@ impl App {
                 if self.opened.is_some() {
                     self.view = View::NowPlaying;
                     self.editing = false;
+                    self.clear_filter();
                     self.pending_playlist_play = None;
                 } else {
                     self.notice = Some("Choose a track or playlist first.".into());
@@ -341,12 +556,17 @@ impl App {
                 self.pending_playlist_play = None;
                 self.view = View::Queue;
                 self.editing = false;
+                self.clear_filter();
                 self.selected = (!self.queue.is_empty()).then_some(0);
             }
             Action::PlayAll | Action::ShufflePlay
                 if self.showing_playlists && self.view == View::Search =>
             {
-                if let Some(playlist) = self.selected.and_then(|i| self.playlists.get(i)).cloned() {
+                if let Some(playlist) = self
+                    .selected_playlist_index()
+                    .and_then(|i| self.playlists.get(i))
+                    .cloned()
+                {
                     let shuffle = matches!(action, Action::ShufflePlay);
                     self.collection = Some(format!("{} · first 1,000 tracks", playlist.title));
                     let request = self.browse(BrowseKind::Playlist(playlist.id), String::new());
@@ -357,7 +577,10 @@ impl App {
             Action::ShufflePlay => {
                 let mut tracks: Vec<Track> = if self.view == View::Search && !self.showing_playlists
                 {
-                    self.tracks.clone()
+                    self.filtered_track_indices()
+                        .into_iter()
+                        .map(|i| self.tracks[i].clone())
+                        .collect()
                 } else {
                     self.queue.iter().cloned().collect()
                 };
@@ -377,8 +600,9 @@ impl App {
                 self.view = View::Discover;
                 self.pending_playlist_play = None;
                 self.editing = false;
+                self.clear_filter();
                 self.selected = Some(0);
-                if self.search_provider == ProviderId::Invidious {
+                if self.search_provider == ProviderId::Invidious && !self.search_all {
                     self.view = View::Search;
                     self.selected = (!self.tracks.is_empty()).then_some(0);
                     self.notice =
@@ -386,9 +610,10 @@ impl App {
                 }
             }
             Action::ToggleSearchKind => {
-                if self.search_provider == ProviderId::Invidious {
+                if self.search_all || self.search_provider == ProviderId::Invidious {
                     self.notice = Some(
-                        "Invidious playlists are not available yet. Use / to search videos.".into(),
+                        "Playlist search is only available when Deezer is selected. Press P to switch."
+                            .into(),
                     );
                     return None;
                 }
@@ -396,23 +621,38 @@ impl App {
                 self.showing_playlists = self.playlist_search;
                 self.request_id += 1;
                 self.loading = false;
+                self.clear_filter();
                 self.tracks.clear();
                 self.playlists.clear();
                 self.selected = None;
                 self.collection = None;
                 self.error = None;
                 self.searched = false;
+                self.search_page = 0;
+                self.can_load_more = false;
                 self.view = View::Search;
             }
             Action::PlayAll if !self.tracks.is_empty() && !self.showing_playlists => {
-                self.queue_generation = self.queue_generation.wrapping_add(1);
-                self.queue = self.tracks.iter().skip(1).cloned().collect();
-                self.begin_playback(self.tracks[0].clone());
-                self.view = View::NowPlaying;
+                let items: Vec<Track> = self
+                    .filtered_track_indices()
+                    .into_iter()
+                    .map(|i| self.tracks[i].clone())
+                    .collect();
+                if let Some((first, rest)) = items.split_first() {
+                    self.queue_generation = self.queue_generation.wrapping_add(1);
+                    self.queue = rest.iter().cloned().collect();
+                    self.begin_playback(first.clone());
+                    self.view = View::NowPlaying;
+                }
             }
             Action::PlayAll => {}
             Action::NextTrack => {
                 self.pending_playlist_play = None;
+                if self.repeat == RepeatMode::Queue
+                    && let Some(current) = self.opened.clone()
+                {
+                    self.queue.push_back(current);
+                }
                 if !self.advance_queue() {
                     self.update(Action::StopPlayback);
                 }
@@ -488,10 +728,25 @@ impl App {
                     self.buffering = true;
                 }
             }
+            Action::SeekTo(target) => {
+                if let Some(track) = &self.opened
+                    && !matches!(
+                        self.playback,
+                        PlaybackState::Stopped | PlaybackState::Error(_)
+                    )
+                {
+                    self.elapsed = target.min(track.duration_secs.saturating_sub(1));
+                    self.elapsed_ms = self.elapsed.saturating_mul(1000);
+                    self.playback_id += 1;
+                    self.playback = PlaybackState::Loading;
+                    self.buffering = true;
+                }
+            }
             Action::StopPlayback => {
                 self.pending_playlist_play = None;
                 self.playback_id += 1;
                 self.playback = PlaybackState::Stopped;
+                self.stream_info = None;
                 self.queue_generation = self.queue_generation.wrapping_add(1);
                 self.queue.clear();
                 self.notice = Some("Playback stopped. Queue cleared.".into());
@@ -499,6 +754,11 @@ impl App {
                     self.selected = None;
                 }
                 self.buffering = false;
+            }
+            Action::StreamMeta { id, info } => {
+                if id == self.playback_id {
+                    self.stream_info = Some(info);
+                }
             }
             Action::PlaybackUpdate {
                 id,
@@ -513,13 +773,34 @@ impl App {
                     self.elapsed = elapsed_ms / 1000;
                     self.buffering = buffering;
                     if finished {
-                        self.advance_queue();
+                        match self.repeat {
+                            RepeatMode::Track if self.opened.is_some() => {
+                                self.replay_current();
+                            }
+                            RepeatMode::Queue => {
+                                if let Some(current) = self.opened.clone() {
+                                    self.queue.push_back(current);
+                                }
+                                self.advance_queue();
+                            }
+                            _ => {
+                                self.advance_queue();
+                            }
+                        }
                     }
                 }
             }
             Action::Quit => self.quit = true,
             Action::Back if self.show_help => self.show_help = false,
             Action::Back if self.editing => self.editing = false,
+            Action::Back if self.filter_editing => {
+                self.clear_filter();
+                self.selected = (self.result_count() > 0).then_some(0);
+            }
+            Action::Back if !self.list_filter.is_empty() => {
+                self.clear_filter();
+                self.selected = (self.result_count() > 0).then_some(0);
+            }
             Action::Back if matches!(self.view, View::Queue | View::NowPlaying) => {
                 self.view = View::Search;
                 self.selected = self
@@ -528,7 +809,7 @@ impl App {
                     .map(|last| self.selected.unwrap_or(0).min(last));
             }
             Action::Back if self.view == View::Search => {
-                if self.search_provider == ProviderId::Invidious {
+                if self.search_provider == ProviderId::Invidious && !self.search_all {
                     self.quit = true;
                     return None;
                 }
@@ -543,14 +824,46 @@ impl App {
                 self.pending_playlist_play = None;
                 self.view = View::Search;
                 self.editing = true;
+                self.filter_editing = false;
                 self.selected = (self.result_count() > 0).then_some(0);
             }
-            Action::Insert(c) => self.query.push(c),
-            Action::Backspace => {
-                self.query.pop();
+            Action::FocusFilter => {
+                if matches!(self.view, View::Search | View::Queue) {
+                    self.editing = false;
+                    self.filter_editing = true;
+                    self.selected = (self.result_count() > 0).then_some(0);
+                }
             }
-            Action::ClearQuery => self.query.clear(),
+            Action::Insert(c) => {
+                if self.filter_editing {
+                    self.list_filter.push(c);
+                    self.selected = (self.result_count() > 0).then_some(0);
+                } else {
+                    self.query.push(c);
+                }
+            }
+            Action::Backspace => {
+                if self.filter_editing {
+                    self.list_filter.pop();
+                    self.selected = (self.result_count() > 0).then_some(0);
+                } else {
+                    self.query.pop();
+                }
+            }
+            Action::ClearQuery => {
+                if self.filter_editing {
+                    self.list_filter.clear();
+                    self.selected = (self.result_count() > 0).then_some(0);
+                } else {
+                    self.query.clear();
+                }
+            }
             Action::SubmitSearch => {
+                if self.filter_editing {
+                    self.filter_editing = false;
+                    self.selected = (self.result_count() > 0).then_some(0);
+                    return None;
+                }
                 self.collection = None;
                 return self.browse(
                     if self.playlist_search {
@@ -561,11 +874,35 @@ impl App {
                     self.query.trim().into(),
                 );
             }
+            Action::LoadMore => {
+                if self.view == View::Search
+                    && !self.showing_playlists
+                    && !self.loading
+                    && self.can_load_more
+                    && !self.last_search_query.is_empty()
+                {
+                    self.request_id += 1;
+                    self.loading = true;
+                    self.search_page += 1;
+                    self.notice = Some("Loading more results…".into());
+                    return Some(SearchRequest {
+                        provider: self.search_provider,
+                        search_all: self.search_all,
+                        id: self.request_id,
+                        query: self.last_search_query.clone(),
+                        kind: BrowseKind::Tracks,
+                        page: self.search_page,
+                    });
+                }
+            }
             Action::SearchFinished { id, result } if id == self.request_id => {
                 self.loading = false;
                 self.searched = true;
                 match result {
                     Ok(tracks) => {
+                        self.can_load_more = !tracks.is_empty()
+                            && !self.last_search_query.is_empty()
+                            && self.search_provider != ProviderId::Mock;
                         if self.view == View::Search {
                             self.selected = (!tracks.is_empty()).then_some(0);
                         }
@@ -575,6 +912,35 @@ impl App {
                 }
             }
             Action::SearchFinished { .. } => {} // Ignore obsolete responses.
+            Action::SearchPageFinished { id, result } if id == self.request_id => {
+                self.loading = false;
+                match result {
+                    Ok(more) => {
+                        let mut added = 0usize;
+                        for track in more {
+                            if !self
+                                .tracks
+                                .iter()
+                                .any(|t| t.provider == track.provider && t.id == track.id)
+                            {
+                                self.tracks.push(track);
+                                added += 1;
+                            }
+                        }
+                        self.can_load_more = added > 0;
+                        self.notice = Some(if added == 0 {
+                            "No more results.".into()
+                        } else {
+                            format!("Loaded {added} more tracks.")
+                        });
+                    }
+                    Err(error) => {
+                        self.can_load_more = false;
+                        self.notice = Some(error);
+                    }
+                }
+            }
+            Action::SearchPageFinished { .. } => {}
             Action::DiscoverGroup(direction) => {
                 if self.view == View::Discover
                     && let Some(selected) = self.selected
@@ -604,14 +970,21 @@ impl App {
             Action::MoveUp => {
                 self.selected = self.selected.map(|i| i.saturating_sub(1));
             }
+            Action::SelectRow(row) => {
+                let count = self.result_count();
+                if row < count {
+                    self.selected = Some(row);
+                }
+            }
             Action::First => self.selected = (self.result_count() > 0).then_some(0),
             Action::Last => self.selected = self.result_count().checked_sub(1),
             Action::OpenTrack if self.view == View::Queue => {
-                if let Some(index) = self.selected
+                if let Some(index) = self.selected_queue_index()
                     && index < self.queue.len()
                 {
                     self.queue.drain(..index);
                     if let Some(track) = self.queue.pop_front() {
+                        self.clear_filter();
                         self.begin_playback(track);
                         self.view = View::NowPlaying;
                     }
@@ -655,13 +1028,17 @@ impl App {
                 }
             }
             Action::OpenTrack if self.showing_playlists => {
-                if let Some(playlist) = self.selected.and_then(|i| self.playlists.get(i)).cloned() {
+                if let Some(playlist) = self
+                    .selected_playlist_index()
+                    .and_then(|i| self.playlists.get(i))
+                    .cloned()
+                {
                     self.collection = Some(format!("{} · first 1,000 tracks", playlist.title));
                     return self.browse(BrowseKind::Playlist(playlist.id), String::new());
                 }
             }
             Action::OpenTrack => {
-                if let Some(track) = self.selected.and_then(|i| self.tracks.get(i)).cloned() {
+                if let Some(track) = self.selected_track().cloned() {
                     self.begin_playback(track);
                     self.view = View::NowPlaying;
                 }
@@ -1244,5 +1621,116 @@ mod tests {
         });
         assert!(app.error.is_none());
         assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn repeat_modes_and_clear_or_shuffle_queue_preserve_current_track() {
+        let a = named_track("a");
+        let b = named_track("b");
+        let c = named_track("c");
+        let mut app = App {
+            opened: Some(a.clone()),
+            playback: PlaybackState::Playing,
+            playback_id: 1,
+            queue: VecDeque::from([b.clone(), c.clone()]),
+            ..Default::default()
+        };
+
+        // Shuffle upcoming queue keeps current track playing.
+        app.update(Action::ShuffleQueue);
+        assert_eq!(app.opened.as_ref(), Some(&a));
+        assert_eq!(app.playback_id, 1);
+        assert_eq!(app.queue.len(), 2);
+
+        // Repeat::Track replays the current track on finish.
+        app.update(Action::CycleRepeat); // Queue
+        assert_eq!(app.repeat, RepeatMode::Queue);
+        app.update(Action::CycleRepeat); // Track
+        assert_eq!(app.repeat, RepeatMode::Track);
+        app.update(Action::PlaybackUpdate {
+            id: 1,
+            state: PlaybackState::Finished,
+            elapsed_ms: 123_000,
+            buffering: false,
+        });
+        assert_eq!(app.opened.as_ref(), Some(&a));
+        assert_eq!(app.playback_id, 2);
+        assert!(matches!(app.playback, PlaybackState::Loading));
+
+        // Repeat::Queue re-enqueues the finished track at the back.
+        app.repeat = RepeatMode::Queue;
+        app.queue = VecDeque::from([b.clone()]);
+        app.update(Action::PlaybackUpdate {
+            id: 2,
+            state: PlaybackState::Finished,
+            elapsed_ms: 123_000,
+            buffering: false,
+        });
+        assert_eq!(app.opened.as_ref(), Some(&b));
+        assert_eq!(app.queue.back(), Some(&a));
+
+        // ClearQueue empties upcoming tracks without stopping playback.
+        let playing_id = app.playback_id;
+        app.update(Action::ClearQueue);
+        assert!(app.queue.is_empty());
+        assert_eq!(app.opened.as_ref(), Some(&b));
+        assert_eq!(app.playback_id, playing_id);
+    }
+
+    #[test]
+    fn list_filter_combined_provider_cycle_pagination_and_seek_to_work() {
+        let mut app = App {
+            providers: vec![ProviderId::Deezer, ProviderId::Invidious],
+            search_provider: ProviderId::Deezer,
+            ..Default::default()
+        };
+        app.update(Action::CycleProvider);
+        assert_eq!(app.search_provider, ProviderId::Invidious);
+        assert!(!app.search_all);
+        app.update(Action::CycleProvider);
+        assert!(app.search_all);
+        assert_eq!(app.search_label(), "All (Deezer + Invidious)");
+        app.update(Action::CycleProvider);
+        assert!(!app.search_all);
+        assert_eq!(app.search_provider, ProviderId::Deezer);
+
+        // Search + pagination deduplicates tracks.
+        app.query = "jazz".into();
+        let req = app.update(Action::SubmitSearch).unwrap();
+        let mut first = named_track("1");
+        first.title = "Blue Train".into();
+        let mut second = named_track("2");
+        second.title = "Autumn Leaves".into();
+        app.update(Action::SearchFinished {
+            id: req.id,
+            result: Ok(vec![first.clone(), second.clone()]),
+        });
+        assert!(app.can_load_more);
+        let page_req = app.update(Action::LoadMore).unwrap();
+        assert_eq!(page_req.page, 1);
+        let mut third = named_track("3");
+        third.title = "So What".into();
+        app.update(Action::SearchPageFinished {
+            id: page_req.id,
+            result: Ok(vec![second.clone(), third.clone()]),
+        });
+        assert_eq!(app.tracks.len(), 3);
+
+        // List filter narrows visible tracks and maps selection back cleanly.
+        app.update(Action::FocusFilter);
+        for ch in "autumn".chars() {
+            app.update(Action::Insert(ch));
+        }
+        assert_eq!(app.filtered_track_indices(), vec![1]);
+        assert_eq!(app.selected_track(), Some(&second));
+        app.update(Action::SubmitSearch); // Exits filter editing, keeps filter.
+        assert!(!app.filter_editing);
+        assert_eq!(app.list_filter, "autumn");
+        app.update(Action::OpenTrack);
+        assert_eq!(app.opened.as_ref(), Some(&second));
+        app.playback = PlaybackState::Playing;
+        app.update(Action::SeekTo(45));
+        assert_eq!(app.elapsed, 45);
+        assert!(matches!(app.playback, PlaybackState::Loading));
     }
 }

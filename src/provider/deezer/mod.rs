@@ -207,7 +207,11 @@ impl DeezerProvider {
         })
     }
 
-    async fn search(&self, query: String) -> Result<Vec<Track>, DeezerError> {
+    pub async fn search_page(
+        &self,
+        query: String,
+        start: usize,
+    ) -> Result<Vec<Track>, DeezerError> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -222,7 +226,7 @@ impl DeezerProvider {
                 &current.token,
                 Some(&current.cookie),
                 json!({
-                    "query": query, "filter": "ALL", "output": "TRACK", "start": 0, "nb": 50,
+                    "query": query, "filter": "ALL", "output": "TRACK", "start": start, "nb": 50,
                 }),
             )
             .await;
@@ -234,6 +238,10 @@ impl DeezerProvider {
                 Err(error)
             }
         }
+    }
+
+    async fn search(&self, query: String) -> Result<Vec<Track>, DeezerError> {
+        self.search_page(query, 0).await
     }
 }
 

@@ -6,7 +6,7 @@ Mélimo is a lightweight music player written in Rust. Search with Deezer or
 Invidious, build one queue, and control playback from your keyboard. Follow
 synchronized lyrics when Deezer provides them.
 
-**v0.4.0 · Linux and macOS · MIT**
+**v0.5.0 · Linux and macOS · MIT**
 
 ![Mélimo playing a fictional track, with synchronized lyrics and the upcoming queue side by side](docs/assets/player.png)
 
@@ -184,8 +184,11 @@ playback. This is a lyrics view, not vocal removal.
 | `a`, `r` | Play all / shuffle and play the displayed set |
 | `e`, `E` | Add at the end / play next |
 | `J`, `K`, `Delete` in Queue | Move down / move up / remove |
+| `S`, `c` | Shuffle upcoming queue / clear queue without stopping |
+| `R` | Cycle repeat mode (`Off`, `Queue`, `Track`) |
+| `F`, `M` | Filter visible list / load more search results |
 | `[`, `n` | Previous track / next track |
-| `:` | Find an action by name, including Save queue and Append saved queue |
+| `:` | Find an action by name, including `save queue <name>` and `load queue <name>` |
 | `p`, `b`, `d` | Player / queue / browse or search |
 | `Space`, `s` | Pause/resume / stop and clear queue |
 | `+/-`, `m` | Volume in 5% steps / mute |
@@ -210,6 +213,15 @@ instance, use `$XDG_CONFIG_HOME/melimo/config.toml` (default
 enabled = true
 # Optional override; omit to discover instances automatically:
 # invidious_instance = "https://example.invalid"
+
+[ui]
+# theme = "dark"          # "dark", "light", or "mono" (overridden by MELIMO_THEME / NO_COLOR)
+# mouse = false           # opt-in mouse support (scroll, click rows, click progress bar)
+
+[playback]
+# default_volume = 100    # 0..=100
+# seek_step_secs = 10     # 1..=60
+# auto_restore_queue = false
 ```
 
 An explicit instance bypasses discovery and speed comparison. Use HTTPS for

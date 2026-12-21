@@ -1,5 +1,21 @@
-# Automatic discovery is enabled without a configuration file.
+# Optional Mélimo configuration: ~/.config/melimo/config.toml (or MELIMO_CONFIG).
+# Invidious discovers HTTPS API instances automatically when omitted.
+
 [invidious]
 enabled = true
-# Optional explicit override, bypassing discovery:
+# Optional override to use one specific instance (bypasses discovery):
 # invidious_instance = "https://example.invalid"
+
+[ui]
+# Theme: "dark" (default), "light", or "mono". MELIMO_THEME and NO_COLOR override this.
+# theme = "dark"
+# Opt-in mouse support (scroll lists, click tracks, click progress bar to seek):
+# mouse = false
+
+[playback]
+# Starting volume percentage (0..=100):
+# default_volume = 100
+# Seek step in seconds for left/right arrows in the player (1..=60):
+# seek_step_secs = 10
+# Automatically append the default saved queue on startup:
+# auto_restore_queue = false

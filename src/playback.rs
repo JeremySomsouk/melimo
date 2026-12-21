@@ -1,8 +1,11 @@
 //! Bounded in-memory pipeline: HTTP -> audio decoder -> PCM -> audio device.
 //! The device callback never waits on network I/O.
 use crate::{
-    app::{action::Action, state::PlaybackState},
-    provider::{Track, router::Providers},
+    app::{
+        action::{Action, StreamInfo},
+        state::PlaybackState,
+    },
+    provider::{ProviderId, Track, router::Providers},
 };
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source, mixer::Mixer};
 use std::{
@@ -110,19 +113,25 @@ pub struct Prepared {
     track: Track,
     rx: Option<mpsc::Receiver<Vec<u8>>>,
     cancelled: Arc<AtomicBool>,
+    range_honored: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     network: JoinHandle<()>,
 }
 impl Prepared {
-    fn new(provider: Arc<Providers>, track: Track) -> Self {
+    fn new(provider: Arc<Providers>, track: Track, offset_secs: u64) -> Self {
         let (tx, rx) = mpsc::channel(32); // Providers send at most 2048 bytes per chunk.
         let cancelled = Arc::new(AtomicBool::new(false));
+        let range_honored = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let failure = error.clone();
         let cancel = cancelled.clone();
+        let honored = range_honored.clone();
         let item = track.clone();
         let network = tokio::spawn(async move {
-            if let Err(message) = provider.stream(item, tx.clone()).await {
+            if let Err(message) = provider
+                .stream_from(item, offset_secs, Some(honored), tx.clone())
+                .await
+            {
                 *failure.lock().unwrap() = Some(message);
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -131,6 +140,7 @@ impl Prepared {
             track,
             rx: Some(rx),
             cancelled,
+            range_honored,
             error,
             network,
         }
@@ -149,12 +159,20 @@ pub struct Preparation {
 }
 impl Preparation {
     pub fn update(&mut self, provider: &Arc<Providers>, track: Option<&Track>) {
-        let track = track.filter(|t| t.provider == crate::provider::ProviderId::Deezer);
+        let track = track.filter(|t| t.provider != ProviderId::Mock);
         if self.next.as_ref().map(|p| &p.track) != track {
-            self.next = track.map(|t| Prepared::new(provider.clone(), t.clone()));
+            self.next = track.map(|t| Prepared::new(provider.clone(), t.clone(), 0));
         }
     }
-    fn take(&mut self, track: &Track) -> Option<Prepared> {
+    pub fn is_ready(&self) -> bool {
+        self.next
+            .as_ref()
+            .is_some_and(|p| !p.cancelled.load(Ordering::Relaxed))
+    }
+    fn take(&mut self, track: &Track, offset: u64) -> Option<Prepared> {
+        if offset > 0 {
+            return None;
+        }
         let prepared = self.next.take()?;
         (prepared.track == *track && !prepared.cancelled.load(Ordering::Relaxed))
             .then_some(prepared)
@@ -187,13 +205,15 @@ impl Playback {
         output: AudioOutput,
         preparation: &mut Preparation,
     ) -> Self {
+        let provider_id = track.provider;
         let mut prepared = preparation
-            .take(&track)
-            .unwrap_or_else(|| Prepared::new(provider, track));
+            .take(&track, offset)
+            .unwrap_or_else(|| Prepared::new(provider, track, offset));
         let audio_rx = prepared.rx.take().unwrap();
         let paused = Arc::new(AtomicBool::new(initially_paused));
         let volume = Arc::new(AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()));
         let cancel = prepared.cancelled.clone();
+        let range_honored = prepared.range_honored.clone();
         let error = prepared.error.clone();
         let pause = paused.clone();
         let gain = volume.clone();
@@ -207,6 +227,8 @@ impl Playback {
                     cancel.clone(),
                     pause,
                     id,
+                    provider_id,
+                    range_honored,
                     &tx,
                     offset,
                     gain,
@@ -360,6 +382,8 @@ fn play(
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     id: u64,
+    provider_id: ProviderId,
+    range_honored: Arc<AtomicBool>,
     tx: &mpsc::Sender<Action>,
     offset: u64,
     volume: Arc<AtomicU32>,
@@ -380,6 +404,21 @@ fn play(
     }
     let channels = decoder.channels();
     let rate = decoder.sample_rate();
+    let range_seek = offset > 0 && range_honored.load(Ordering::Acquire);
+    let codec = match provider_id {
+        ProviderId::Deezer => "MP3 · 128k",
+        ProviderId::Invidious => "AAC/M4A",
+        ProviderId::Mock => "DEMO",
+    };
+    let _ = tx.try_send(Action::StreamMeta {
+        id,
+        info: StreamInfo {
+            codec: codec.into(),
+            sample_rate: rate,
+            channels,
+            range_seek,
+        },
+    });
     let (sink, device_failed) = output.sink(&cancel)?;
     let (pcm_tx, pcm_rx) = sync::sync_channel(8); // At most 128 KiB of queued PCM; recycled buffers are separately bounded.
     let (recycle, recycled) = sync::sync_channel::<Vec<f32>>(9);
@@ -387,10 +426,14 @@ fn play(
     thread::Builder::new()
         .name("melimo-decode".into())
         .spawn(move || {
-            // Reopen and decode forward for seeks: bounded memory, no disk cache.
-            let skip = offset
-                .saturating_mul(u64::from(rate))
-                .saturating_mul(u64::from(channels));
+            // Reopen and decode forward when Range seeking is unavailable.
+            let skip = if range_seek {
+                0
+            } else {
+                offset
+                    .saturating_mul(u64::from(rate))
+                    .saturating_mul(u64::from(channels))
+            };
             if !discard_samples(&mut decoder, skip, &decode_cancel) {
                 return;
             }
@@ -498,6 +541,7 @@ mod tests {
             track,
             rx: Some(rx),
             cancelled,
+            range_honored: Arc::new(AtomicBool::new(false)),
             error: Arc::new(Mutex::new(error)),
             network,
         }
@@ -535,7 +579,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!preparation.next.as_ref().unwrap().network.is_finished());
-        let mut promoted = preparation.take(&track).unwrap();
+        let mut promoted = preparation.take(&track, 0).unwrap();
         let rx = promoted.rx.as_mut().unwrap();
         for i in 0..100u8 {
             let bytes = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -561,16 +605,20 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         preparation.next = Some(synthetic_prepared(track.clone(), None));
         let cancel = preparation.next.as_ref().unwrap().cancelled.clone();
-        assert!(preparation.take(&synthetic_track("2")).is_none());
+        assert!(preparation.take(&synthetic_track("2"), 0).is_none());
         assert!(cancel.load(Ordering::Relaxed));
         preparation.next = Some(synthetic_prepared(
             track.clone(),
             Some("unavailable".into()),
         ));
-        assert!(preparation.take(&track).is_none());
-        let mut invidious = track;
+        assert!(preparation.take(&track, 0).is_none());
+        let mut invidious = track.clone();
         invidious.provider = crate::provider::ProviderId::Invidious;
         preparation.update(&providers, Some(&invidious));
+        assert!(preparation.next.is_some());
+        let mut mock = track;
+        mock.provider = crate::provider::ProviderId::Mock;
+        preparation.update(&providers, Some(&mock));
         assert!(preparation.next.is_none());
     }
     #[test]
@@ -674,6 +722,7 @@ mod tests {
                 track: track.clone(),
                 rx: Some(bytes),
                 cancelled: Arc::new(AtomicBool::new(false)),
+                range_honored: Arc::new(AtomicBool::new(false)),
                 error: Arc::new(Mutex::new(None)),
                 network,
             }),
@@ -692,10 +741,16 @@ mod tests {
             output.clone(),
             &mut preparation,
         );
-        let paused = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let paused = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let msg = rx.recv().await.unwrap();
+                if !matches!(msg, Action::StreamMeta { .. }) {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             paused,
             Action::PlaybackUpdate {
@@ -775,6 +830,8 @@ mod tests {
                 stop,
                 Arc::new(AtomicBool::new(false)),
                 1,
+                ProviderId::Deezer,
+                Arc::new(AtomicBool::new(false)),
                 &notify,
                 0,
                 Arc::new(AtomicU32::new(1.0f32.to_bits())),

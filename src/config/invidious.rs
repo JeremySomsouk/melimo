@@ -3,13 +3,40 @@ use reqwest::Url;
 use serde::Deserialize;
 use std::{env, fs, io::Read, path::PathBuf};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub invidious: InvidiousSettings,
+    pub ui: UiSettings,
+    pub playback: PlaybackSettings,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiSettings {
+    pub theme: String,
+    pub mouse: bool,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlaybackSettings {
+    pub default_volume: u8,
+    pub seek_step_secs: u64,
+    pub auto_restore_queue: bool,
+}
+
+impl Default for PlaybackSettings {
+    fn default() -> Self {
+        Self {
+            default_volume: 100,
+            seek_step_secs: 10,
+            auto_restore_queue: false,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InvidiousSettings {
     pub enabled: bool,
@@ -61,9 +88,19 @@ impl Settings {
 
     fn parse(text: &str) -> Result<Self, String> {
         // Parser diagnostics can contain local settings: never echo them.
-        let settings: Self = toml::from_str(text)
-            .map_err(|_| "Invalid Mélimo TOML configuration. Expected [invidious], enabled (boolean) and invidious_instance (URL string).")?;
+        let settings: Self = toml::from_str(text).map_err(
+            |_| "Invalid Mélimo TOML configuration. Check [invidious], [ui] and [playback] fields.",
+        )?;
         settings.invidious.instance()?;
+        if !matches!(settings.ui.theme.as_str(), "" | "dark" | "light" | "mono") {
+            return Err("Invalid ui.theme. Expected \"dark\", \"light\", or \"mono\".".into());
+        }
+        if settings.playback.default_volume > 100 {
+            return Err("Invalid playback.default_volume. Expected 0 to 100.".into());
+        }
+        if !(1..=60).contains(&settings.playback.seek_step_secs) {
+            return Err("Invalid playback.seek_step_secs. Expected 1 to 60 seconds.".into());
+        }
         Ok(settings)
     }
 }
@@ -129,5 +166,22 @@ mod tests {
         );
         assert!(Settings::parse("[invidious]\nenabled = 'yes'").is_err());
         assert!(Settings::parse("[invidious]\nenabeld = true").is_err());
+    }
+
+    #[test]
+    fn ui_and_playback_settings_are_parsed_and_validated() {
+        let s = Settings::parse(
+            "[ui]\ntheme = 'light'\nmouse = true\n[playback]\ndefault_volume = 75\nseek_step_secs = 15\nauto_restore_queue = true",
+        )
+        .unwrap();
+        assert_eq!(s.ui.theme, "light");
+        assert!(s.ui.mouse);
+        assert_eq!(s.playback.default_volume, 75);
+        assert_eq!(s.playback.seek_step_secs, 15);
+        assert!(s.playback.auto_restore_queue);
+        assert!(Settings::parse("[ui]\ntheme = 'neon'").is_err());
+        assert!(Settings::parse("[playback]\ndefault_volume = 101").is_err());
+        assert!(Settings::parse("[playback]\nseek_step_secs = 0").is_err());
+        assert!(Settings::parse("[playback]\nseek_step_secs = 61").is_err());
     }
 }

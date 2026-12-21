@@ -69,10 +69,13 @@ async fn start() -> Result<(), String> {
         return Err("An interactive terminal is required.".into());
     }
     if args.first().is_some_and(|arg| arg == "--mock") {
-        run(Providers {
-            mock: true,
-            ..Default::default()
-        })
+        run(
+            Providers {
+                mock: true,
+                ..Default::default()
+            },
+            config::invidious::Settings::default(),
+        )
     } else {
         let settings = config::invidious::Settings::load()?;
         let invidious = if settings.invidious.enabled {
@@ -89,11 +92,14 @@ async fn start() -> Result<(), String> {
         } else {
             Some(connect(&args).await?)
         };
-        run(Providers {
-            deezer,
-            invidious,
-            mock: false,
-        })
+        run(
+            Providers {
+                deezer,
+                invidious,
+                mock: false,
+            },
+            settings,
+        )
     }
 }
 
@@ -145,9 +151,16 @@ async fn login_provider() -> Result<DeezerProvider, String> {
     Ok(provider)
 }
 
-fn run(provider: Providers) -> Result<(), String> {
+fn run(provider: Providers, settings: config::invidious::Settings) -> Result<(), String> {
+    let mouse = settings.ui.mouse;
     let mut terminal = ratatui::init();
-    let result = app::run(&mut terminal, provider);
+    if mouse {
+        let _ = crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture);
+    }
+    let result = app::run(&mut terminal, provider, settings);
+    if mouse {
+        let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture);
+    }
     ratatui::restore();
     result.map_err(|_| "Terminal I/O failed.".into())
 }

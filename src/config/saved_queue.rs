@@ -53,26 +53,52 @@ struct TrackRef<'a>(#[serde(with = "StoredTrack")] &'a Track);
 #[serde(transparent)]
 struct OwnedTrack(#[serde(with = "StoredTrack")] Track);
 
-fn slot(demo: bool) -> Result<PathBuf, String> {
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn slot(demo: bool, name: Option<&str>) -> Result<PathBuf, String> {
     if store::disabled() {
         return Err("Queue storage is disabled for this session.".into());
     }
-    let name = if demo {
-        "queue-demo.json"
-    } else {
-        "queue.json"
+    let filename = match name {
+        None => {
+            if demo {
+                "queue-demo.json".to_owned()
+            } else {
+                "queue.json".to_owned()
+            }
+        }
+        Some(name) => {
+            if !valid_name(name) {
+                return Err(
+                    "Queue names must be 1–32 ASCII letters, digits, hyphens or underscores."
+                        .into(),
+                );
+            }
+            let lower = name.to_ascii_lowercase();
+            if demo {
+                format!("queue-demo-{lower}.json")
+            } else {
+                format!("queue-{lower}.json")
+            }
+        }
     };
     store::session_path()
-        .map(|path| path.with_file_name(name))
+        .map(|path| path.with_file_name(filename))
         .ok_or_else(|| "Cannot locate the saved queue directory.".into())
 }
 
-pub fn save(queue: &VecDeque<Track>, demo: bool) -> Result<(), String> {
-    save_at(&slot(demo)?, queue)
+pub fn save_named(queue: &VecDeque<Track>, demo: bool, name: Option<&str>) -> Result<(), String> {
+    save_at(&slot(demo, name)?, queue)
 }
 
-pub fn load(demo: bool) -> Result<VecDeque<Track>, String> {
-    load_at(&slot(demo)?)
+pub fn load_named(demo: bool, name: Option<&str>) -> Result<VecDeque<Track>, String> {
+    load_at(&slot(demo, name)?)
 }
 
 fn valid_track(track: &Track) -> bool {
@@ -295,5 +321,16 @@ mod tests {
             fs::write(&path.0, value).unwrap();
             assert!(load_at(&path.0).is_err());
         }
+    }
+
+    #[test]
+    fn named_queue_validation_rejects_traversal_and_invalid_chars() {
+        assert!(valid_name("focus"));
+        assert!(valid_name("Late_Night-2026"));
+        assert!(!valid_name(""));
+        assert!(!valid_name("../etc"));
+        assert!(!valid_name("a/b"));
+        assert!(!valid_name("a.json"));
+        assert!(!valid_name(&"a".repeat(33)));
     }
 }

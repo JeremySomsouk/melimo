@@ -1,3 +1,14 @@
+# v0.5.0 release
+
+Version 0.5.0 adds repeat modes, live queue shuffle and clear, named saved
+queues, inline list filtering, combined Deezer + Invidious search, search
+pagination, Invidious next-track preparation, Deezer MP3 `Range` seeking,
+codec/readiness status in the player, `[ui]`/`[playback]` config defaults,
+optional mouse support, and macOS CI + automated release workflows. See
+[the changelog](../CHANGELOG.md).
+
+---
+
 # v0.4.0 release preparation
 
 Version 0.4.0 updates the player, queue and command interface. The package is

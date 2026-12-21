@@ -5,16 +5,31 @@ use blowfish::{
     cipher::{BlockDecrypt, KeyInit},
 };
 use md5::{Digest, Md5};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc;
 
 const MEDIA_ENDPOINT: &str = "https://media.deezer.com/v1/get_url";
 const STRIPE: usize = 2048;
+const MP3_128_BYTES_PER_SEC: u64 = 16_000;
 const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
 
 impl DeezerProvider {
     pub(super) async fn stream(
         &self,
         id: String,
+        audio: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), DeezerError> {
+        self.stream_from(id, 0, None, audio).await
+    }
+
+    pub async fn stream_from(
+        &self,
+        id: String,
+        offset_secs: u64,
+        range_honored: Option<Arc<AtomicBool>>,
         audio: mpsc::Sender<Vec<u8>>,
     ) -> Result<(), DeezerError> {
         let numeric_id = id.parse::<u64>().map_err(|_| DeezerError::Unavailable)?;
@@ -56,25 +71,33 @@ impl DeezerProvider {
             .as_deref()
             .map(|s| reqwest::Url::parse(s).unwrap())
             .unwrap_or(url);
+        let start_stripe =
+            (offset_secs.saturating_mul(MP3_128_BYTES_PER_SEC) / STRIPE as u64) as usize;
+        let start_byte = (start_stripe as u64).saturating_mul(STRIPE as u64);
         // No cookie or API token headers on the media host. Never follow redirects.
-        let mut response = tokio::time::timeout(
-            Duration::from_secs(20),
-            self.client
-                .get(url)
-                .timeout(Duration::from_secs(2 * 60 * 60))
-                .send(),
-        )
-        .await
-        .map_err(|_| DeezerError::Timeout)?
-        .map_err(network_error)?;
+        let mut media_req = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(2 * 60 * 60));
+        if start_byte > 0 {
+            media_req = media_req.header(reqwest::header::RANGE, format!("bytes={start_byte}-"));
+        }
+        let mut response = tokio::time::timeout(Duration::from_secs(20), media_req.send())
+            .await
+            .map_err(|_| DeezerError::Timeout)?
+            .map_err(network_error)?;
         if !response.status().is_success() {
             return Err(DeezerError::Unavailable);
+        }
+        let partial = start_byte > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if let Some(flag) = &range_honored {
+            flag.store(partial, Ordering::Release);
         }
         let expected = response.content_length();
         if expected.is_some_and(|n| n > MAX_AUDIO_BYTES as u64) {
             return Err(DeezerError::Response);
         }
-        let mut decoder = Stripes::new(&track_id);
+        let mut decoder = Stripes::with_index(&track_id, if partial { start_stripe } else { 0 });
         let mut total = 0usize;
         loop {
             // A stalled network must not leave the player waiting forever.
@@ -191,7 +214,12 @@ struct Stripes {
     index: usize,
 }
 impl Stripes {
+    #[cfg(test)]
     fn new(id: &str) -> Self {
+        Self::with_index(id, 0)
+    }
+
+    fn with_index(id: &str, index: usize) -> Self {
         // Public web-player protocol constant; not a user credential.
         let secret = b"g4el58wc0zvf9na1";
         let digest = format!("{:x}", Md5::digest(id.as_bytes()));
@@ -202,7 +230,7 @@ impl Stripes {
         Self {
             cipher: Blowfish::new_from_slice(&key).expect("fixed 16-byte key"),
             pending: Vec::with_capacity(STRIPE),
-            index: 0,
+            index,
         }
     }
     fn push(&mut self, mut data: &[u8]) -> Vec<Vec<u8>> {

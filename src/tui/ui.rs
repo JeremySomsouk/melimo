@@ -10,8 +10,27 @@ use ratatui::{
     widgets::{Block, Paragraph, TableState, Wrap},
 };
 
+#[derive(Default, Clone, Copy)]
+pub struct UiLayout {
+    pub progress_bar: Option<Rect>,
+    pub table_rows: Option<Rect>,
+    pub table_offset: usize,
+    pub row_height: u16,
+}
+
+#[cfg(test)]
 pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableState) {
-    let theme = Theme::from_env();
+    let _ = render_with_layout(frame, app, provider, table);
+}
+
+pub fn render_with_layout(
+    frame: &mut Frame,
+    app: &App,
+    provider: &str,
+    table: &mut TableState,
+) -> UiLayout {
+    let theme = Theme::resolve(&app.theme_name);
+    let mut layout = UiLayout::default();
     let area = frame.area();
     frame.render_widget(Block::default().style(theme.base()), area);
     let full_player = app.view == View::NowPlaying && !app.show_help;
@@ -96,9 +115,9 @@ pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableSta
     } else {
         match app.view {
             View::Discover => browse::discover(frame, body, app, &theme, table),
-            View::Search => browse::search(frame, body, app, &theme, table),
-            View::Queue => browse::queue(frame, body, app, &theme, table),
-            View::NowPlaying => player::full(frame, body, app, &theme),
+            View::Search => browse::search(frame, body, app, &theme, table, &mut layout),
+            View::Queue => browse::queue(frame, body, app, &theme, table, &mut layout),
+            View::NowPlaying => player::full(frame, body, app, &theme, &mut layout),
         }
     }
     if let Some(message) = &app.notice {
@@ -109,6 +128,12 @@ pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableSta
         &[("Esc", "close help"), ("Ctrl+C", "quit")]
     } else if app.editing {
         &[("Enter", "search"), ("Esc", "cancel"), ("Ctrl+U", "clear")]
+    } else if app.filter_editing {
+        &[
+            ("Enter", "keep filter"),
+            ("Esc", "clear"),
+            ("Ctrl+U", "reset"),
+        ]
     } else if app.view == View::Queue && app.queue.is_empty() {
         &[("/", "search"), (":", "append saved queue")]
     } else if app.view == View::Queue {
@@ -116,8 +141,9 @@ pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableSta
             ("J/K", "move"),
             ("E", "to front"),
             ("Del", "remove"),
-            ("Enter", "play"),
-            ("r", "shuffle"),
+            ("S", "shuffle"),
+            ("c", "clear"),
+            ("F", "filter"),
         ]
     } else if app.view == View::Discover {
         &[("Enter", "browse"), ("←/→", "group"), ("/", "search")]
@@ -125,19 +151,34 @@ pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableSta
         &[
             ("l", "lyrics"),
             ("b", "queue"),
+            ("R", "repeat"),
             ("[", "previous"),
             ("n", "next"),
         ]
     } else if app.selected.is_none() {
         &[("/", "search"), ("b", "queue")]
     } else if app.showing_playlists {
-        &[("Enter", "inspect"), ("a", "play"), ("r", "shuffle")]
+        &[
+            ("Enter", "inspect"),
+            ("a", "play"),
+            ("r", "shuffle"),
+            ("F", "filter"),
+        ]
+    } else if app.can_load_more {
+        &[
+            ("Enter", "play"),
+            ("E", "next"),
+            ("e", "queue"),
+            ("M", "more"),
+            ("F", "filter"),
+        ]
     } else {
         &[
             ("Enter", "play"),
             ("E", "play next"),
             ("e", "enqueue"),
             ("a", "play all"),
+            ("F", "filter"),
         ]
     };
     let palette_width = if app.show_help || app.editing {
@@ -162,7 +203,8 @@ pub fn render(frame: &mut Frame, app: &App, provider: &str, table: &mut TableSta
         .right_aligned(),
         commands,
     );
-    player::dock(frame, dock, app, &theme);
+    player::dock(frame, dock, app, &theme, &mut layout);
+    layout
 }
 
 fn key_line(keys: &[(&str, &str)], width: u16, theme: &Theme) -> Line<'static> {
@@ -221,7 +263,8 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         ("g/G", "First / last row"),
         ("←/→", "Change Discover group"),
         ("d · p · b", "Discover / player / queue"),
-        ("Tab · P", "Search type / provider"),
+        ("Tab · P", "Search type / provider (incl. All)"),
+        ("F · M", "Filter list / load more results"),
         ("L", "Refresh Deezer login"),
         ("q/Esc", "Back, then quit"),
         ("Ctrl+C", "Quit immediately"),
@@ -231,14 +274,16 @@ fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         ("Enter", "Play track / open playlist"),
         ("e · E", "Queue last / play next"),
         ("J/K · Del", "Move down/up / remove"),
+        ("S · c", "Shuffle / clear upcoming queue"),
+        ("R", "Cycle repeat (Off/Queue/Track)"),
         ("Space", "Pause / resume"),
         ("[ · n", "Previous / next track"),
-        ("←/→", "Seek 10 seconds in player"),
+        ("←/→", "Seek in player"),
         ("+/- · m", "Volume / mute"),
         ("a · r", "Play all / shuffle"),
         ("l · f", "Lyrics / Deezer favorite"),
         ("s", "Stop and clear queue"),
-        (":", "Save / append a saved queue"),
+        (":", "Save / append named queues"),
     ];
     let section = |items: &[(&str, &str)]| -> Vec<Line<'static>> {
         items

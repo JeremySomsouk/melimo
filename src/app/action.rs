@@ -1,5 +1,13 @@
 use crate::provider::Track;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub range_seek: bool,
+}
+
 pub enum Action {
     Quit,
     Redraw,
@@ -11,24 +19,34 @@ pub enum Action {
     Enqueue,
     QueueNext,
     MoveQueued(isize),
-    SaveQueue,
-    RestoreQueue,
-    QueueSaved(Result<usize, String>),
+    ClearQueue,
+    ShuffleQueue,
+    CycleRepeat,
+    SaveQueue(Option<String>),
+    RestoreQueue(Option<String>),
+    QueueSaved {
+        name: Option<String>,
+        result: Result<usize, String>,
+    },
     QueueLoaded {
         generation: u64,
+        name: Option<String>,
         result: Result<std::collections::VecDeque<Track>, String>,
     },
     RemoveQueued,
     Back,
     ToggleHelp,
     FocusSearch,
+    FocusFilter,
     Insert(char),
     Backspace,
     ClearQuery,
     SubmitSearch,
+    LoadMore,
     DiscoverGroup(isize),
     MoveDown,
     MoveUp,
+    SelectRow(usize),
     First,
     Last,
     OpenTrack,
@@ -53,7 +71,12 @@ pub enum Action {
     VolumeDown,
     ToggleMute,
     SeekRelative(i64),
+    SeekTo(u64),
     StopPlayback,
+    StreamMeta {
+        id: u64,
+        info: StreamInfo,
+    },
     PlaybackUpdate {
         id: u64,
         state: super::state::PlaybackState,
@@ -61,6 +84,10 @@ pub enum Action {
         buffering: bool,
     },
     SearchFinished {
+        id: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    SearchPageFinished {
         id: u64,
         result: Result<Vec<Track>, String>,
     },

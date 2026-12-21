@@ -63,19 +63,32 @@ fn apply(
         .then(|| app.queue.front())
         .flatten();
     preparation.update(provider, next);
+    app.next_prepared = preparation.is_ready();
     request
 }
 
-pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::Result<()> {
+pub fn run(
+    terminal: &mut ratatui::DefaultTerminal,
+    provider: Providers,
+    settings: crate::config::invidious::Settings,
+) -> io::Result<()> {
     let provider = Arc::new(provider);
     let mut app = App::default();
     app.providers = provider.available();
     app.search_provider = app.providers.first().copied().unwrap_or_default();
+    app.volume = state::Volume::from_percent(settings.playback.default_volume);
+    app.seek_step_secs = settings.playback.seek_step_secs;
+    app.theme_name = settings.ui.theme;
+    app.mouse_enabled = settings.ui.mouse;
     app.update(Action::Discover);
     let mut table = TableState::default();
+    let mut layout = tui::ui::UiLayout::default();
     let mut palette = None;
     let mut queue_store_busy = false;
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(16);
+    if settings.playback.auto_restore_queue && !provider.mock {
+        queue_store_busy = saved::start(&mut app, false, false, None, &tx);
+    }
     let mut playback = None;
     let output = crate::playback::AudioOutput::default();
     let mut preparation = crate::playback::Preparation::default();
@@ -92,7 +105,10 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
                 if matches!(action, Action::FavoriteFinished(_)) {
                     favorite_job = None;
                 }
-                if matches!(action, Action::QueueSaved(_) | Action::QueueLoaded { .. }) {
+                if matches!(
+                    action,
+                    Action::QueueSaved { .. } | Action::QueueLoaded { .. }
+                ) {
                     queue_store_busy = false;
                 }
                 apply(
@@ -128,7 +144,8 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
             }
             if dirty {
                 terminal.draw(|frame| {
-                    tui::ui::render(frame, &app, app.search_provider.name(), &mut table);
+                    layout =
+                        tui::ui::render_with_layout(frame, &app, app.search_label(), &mut table);
                     if let Some(palette) = &palette {
                         tui::palette::Palette::render(palette, frame, &app);
                     }
@@ -140,18 +157,21 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
                     last_title = Some(title);
                 }
             }
-            if let Some(action) = tui::event::read_action(&app, &mut palette)? {
+            if let Some(action) = tui::event::read_action(&app, &mut palette, &layout)? {
                 dirty = true;
-                if matches!(action, Action::SaveQueue | Action::RestoreQueue) {
+                if let Action::SaveQueue(name) = action {
                     if queue_store_busy {
                         app.notice = Some("A saved queue operation is in progress.".into());
                     } else {
-                        queue_store_busy = saved::start(
-                            &mut app,
-                            matches!(action, Action::SaveQueue),
-                            provider.mock,
-                            &tx,
-                        );
+                        queue_store_busy = saved::start(&mut app, true, provider.mock, name, &tx);
+                    }
+                    continue;
+                }
+                if let Action::RestoreQueue(name) = action {
+                    if queue_store_busy {
+                        app.notice = Some("A saved queue operation is in progress.".into());
+                    } else {
+                        queue_store_busy = saved::start(&mut app, false, provider.mock, name, &tx);
                     }
                     continue;
                 }
@@ -188,12 +208,18 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
                     });
                     while let Ok(action) = rx.try_recv() {
                         // Login invalidates playback and browse jobs. Local queue I/O is independent.
-                        if matches!(action, Action::QueueSaved(_) | Action::QueueLoaded { .. }) {
+                        if matches!(
+                            action,
+                            Action::QueueSaved { .. } | Action::QueueLoaded { .. }
+                        ) {
                             queue_store_busy = false;
                             app.update(action);
                         }
                     }
                     *terminal = ratatui::init();
+                    if app.mouse_enabled {
+                        let _ = execute!(io::stdout(), crossterm::event::EnableMouseCapture);
+                    }
                     app.notice = Some(match result {
                         Ok(true) => "Deezer session refreshed.".into(),
                         Ok(false) => "Session refreshed, but login could not be saved.".into(),
@@ -202,25 +228,17 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
                     continue;
                 }
                 if matches!(action, Action::ToggleFavorite) {
-                    if favorite_job.is_none() {
-                        let track = match app.view {
-                            state::View::NowPlaying => app.opened.as_ref(),
-                            state::View::Queue => app.selected.and_then(|i| app.queue.get(i)),
-                            state::View::Search if !app.showing_playlists => {
-                                app.selected.and_then(|i| app.tracks.get(i))
-                            }
-                            _ => None,
-                        };
-                        if let Some(track) = track {
-                            let id = track.clone();
-                            let provider = Arc::clone(&provider);
-                            let tx = tx.clone();
-                            app.notice = Some("Updating favorite…".into());
-                            favorite_job = Some(tokio::spawn(async move {
-                                let result = provider.toggle_favorite(id).await;
-                                let _ = tx.send(Action::FavoriteFinished(result)).await;
-                            }));
-                        }
+                    if favorite_job.is_none()
+                        && let Some(track) = app.selected_track()
+                    {
+                        let id = track.clone();
+                        let provider = Arc::clone(&provider);
+                        let tx = tx.clone();
+                        app.notice = Some("Updating favorite…".into());
+                        favorite_job = Some(tokio::spawn(async move {
+                            let result = provider.toggle_favorite(id).await;
+                            let _ = tx.send(Action::FavoriteFinished(result)).await;
+                        }));
                     }
                     continue;
                 }
@@ -240,9 +258,24 @@ pub fn run(terminal: &mut ratatui::DefaultTerminal, provider: Providers) -> io::
                     let tx = tx.clone();
                     job = Some(tokio::spawn(async move {
                         let action = if matches!(request.kind, BrowseKind::Tracks) {
-                            Action::SearchFinished {
-                                id: request.id,
-                                result: provider.search(request.provider, request.query).await,
+                            let result = provider
+                                .search_page(
+                                    request.provider,
+                                    request.search_all,
+                                    request.query,
+                                    request.page,
+                                )
+                                .await;
+                            if request.page == 0 {
+                                Action::SearchFinished {
+                                    id: request.id,
+                                    result,
+                                }
+                            } else {
+                                Action::SearchPageFinished {
+                                    id: request.id,
+                                    result,
+                                }
                             }
                         } else {
                             Action::BrowseFinished {

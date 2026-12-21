@@ -3,6 +3,7 @@ use super::{
     BrowseKind, BrowseResults, Lyrics, MusicProvider, ProviderId, Track, deezer::DeezerProvider,
     invidious::AutomaticProvider, mock::MockProvider,
 };
+use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
@@ -35,12 +36,68 @@ impl Providers {
             "Invidious is disabled. Configure [invidious] and restart Mélimo.".into()
         })
     }
+    #[cfg(test)]
     pub async fn search(&self, provider: ProviderId, query: String) -> Result<Vec<Track>, String> {
+        self.search_page(provider, false, query, 0).await
+    }
+
+    pub async fn search_page(
+        &self,
+        provider: ProviderId,
+        search_all: bool,
+        query: String,
+        page: usize,
+    ) -> Result<Vec<Track>, String> {
+        if search_all && !self.mock {
+            return self.search_combined(query, page).await;
+        }
         match provider {
-            ProviderId::Deezer => self.deezer()?.search_tracks(query).await,
-            ProviderId::Invidious => self.invidious()?.search_tracks(query).await,
-            ProviderId::Mock if self.mock => MockProvider.search_tracks(query).await,
+            ProviderId::Deezer => self
+                .deezer()?
+                .search_page(query, page.saturating_mul(50))
+                .await
+                .map_err(|e| e.to_string()),
+            ProviderId::Invidious => {
+                self.invidious()?
+                    .search_tracks_page(query, page.saturating_add(1))
+                    .await
+            }
+            ProviderId::Mock if self.mock => {
+                if page > 0 {
+                    Ok(Vec::new())
+                } else {
+                    MockProvider.search_tracks(query).await
+                }
+            }
             ProviderId::Mock => Err("Offline demo is not enabled.".into()),
+        }
+    }
+
+    async fn search_combined(&self, query: String, page: usize) -> Result<Vec<Track>, String> {
+        let deezer_fut = async {
+            match &self.deezer {
+                Some(d) => d
+                    .search_page(query.clone(), page.saturating_mul(50))
+                    .await
+                    .map_err(|e| e.to_string()),
+                None => Err("Deezer is not connected.".into()),
+            }
+        };
+        let invidious_fut = async {
+            match &self.invidious {
+                Some(i) => {
+                    i.search_tracks_page(query.clone(), page.saturating_add(1))
+                        .await
+                }
+                None => Err("Invidious is disabled.".into()),
+            }
+        };
+        let (dz, inv) = tokio::join!(deezer_fut, invidious_fut);
+        match (dz, inv) {
+            (Ok(a), Ok(b)) => Ok(interleave(a, b)),
+            (Ok(a), Err(_)) => Ok(a),
+            (Err(_), Ok(b)) => Ok(b),
+            (Err(e1), Err(e2)) => Err(format!("Deezer: {e1} · Invidious: {e2}")),
         }
     }
     pub async fn browse(
@@ -55,9 +112,24 @@ impl Providers {
             _ => Err("Discovery and playlists are unavailable for this provider. Use / to search videos.".into()),
         }
     }
+    #[cfg(test)]
     pub async fn stream(&self, item: Track, audio: mpsc::Sender<Vec<u8>>) -> Result<(), String> {
+        self.stream_from(item, 0, None, audio).await
+    }
+
+    pub async fn stream_from(
+        &self,
+        item: Track,
+        offset_secs: u64,
+        range_honored: Option<Arc<AtomicBool>>,
+        audio: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), String> {
         match item.provider {
-            ProviderId::Deezer => self.deezer()?.stream_track(item.id, audio).await,
+            ProviderId::Deezer => self
+                .deezer()?
+                .stream_from(item.id, offset_secs, range_honored, audio)
+                .await
+                .map_err(|e| e.to_string()),
             ProviderId::Invidious => self.invidious()?.stream(&item, audio).await,
             ProviderId::Mock => MockProvider.stream_track(item.id, audio).await,
         }
@@ -77,6 +149,32 @@ impl Providers {
     pub async fn reauthenticate(&self, arl: crate::config::Arl) -> Result<(), String> {
         self.deezer()?.reauthenticate(arl).await
     }
+}
+
+fn interleave<T>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ia = a.into_iter();
+    let mut ib = b.into_iter();
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) => {
+                out.push(x);
+                out.push(y);
+            }
+            (Some(x), None) => {
+                out.push(x);
+                out.extend(ia);
+                break;
+            }
+            (None, Some(y)) => {
+                out.push(y);
+                out.extend(ib);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 #[cfg(test)]

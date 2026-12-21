@@ -50,18 +50,27 @@ impl AutomaticProvider {
         }
     }
 
+    #[cfg(test)]
     pub async fn search_tracks(&self, query: String) -> Result<Vec<Track>, String> {
+        self.search_tracks_page(query, 1).await
+    }
+
+    pub async fn search_tracks_page(
+        &self,
+        query: String,
+        page: usize,
+    ) -> Result<Vec<Track>, String> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
         if let Some(provider) = &self.fixed {
-            return provider.search_tracks(query).await;
+            return provider.search_tracks_page(query, page).await;
         }
         for url in self.candidates().await? {
             let provider = InvidiousProvider::new(url.clone())?;
             match tokio::time::timeout(
                 Duration::from_secs(4),
-                provider.search_tracks(query.clone()),
+                provider.search_tracks_page(query.clone(), page),
             )
             .await
             {

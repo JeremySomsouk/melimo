@@ -16,8 +16,13 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub fn from_env() -> Self {
-        let mode = std::env::var("MELIMO_THEME").unwrap_or_default();
+    pub fn resolve(config_theme: &str) -> Self {
+        let env_mode = std::env::var("MELIMO_THEME").unwrap_or_default();
+        let mode = if env_mode.is_empty() {
+            config_theme
+        } else {
+            env_mode.as_str()
+        };
         Self {
             light: mode == "light",
             monochrome: mode == "mono"
